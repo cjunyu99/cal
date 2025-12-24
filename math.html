@@ -1,0 +1,973 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { Play, RotateCcw, Trophy, Clock, Star, AlertCircle, CheckCircle, Calculator, ArrowRight, Hand, XCircle, Settings, Layers, Hash, CheckSquare, MousePointerClick, User, FileText, Download, LogOut } from 'lucide-react';
+
+/**
+ * 台灣國小數學直式計算練習 - PDF 下載版
+ * Taiwan Elementary School Math Vertical Calculation Practice - PDF Download
+ * Fixes:
+ * 1. Replaced "Download Image" with "Download PDF".
+ * 2. Integrated jsPDF via CDN to generate A4 PDF files.
+ * 3. Handles Chinese characters by rasterizing canvas to image before embedding in PDF.
+ */
+
+// --- Types & Constants ---
+
+type GameMode = '2min_prac' | '4min_prac' | '1min' | '2min';
+type Difficulty = 'basic' | 'times_table' | '2digit_as' | '3digit_as' | '2digit_md' | '3digit_md';
+type Operator = '+' | '-' | '×' | '÷';
+
+interface GridCell {
+  val: string;
+  isInput: boolean;
+  target?: string;
+  slotId?: number;
+  isLine?: boolean;
+  borderTop?: boolean;
+}
+
+interface Problem {
+  grid: GridCell[][];
+  inputCount: number;
+  difficulty: Difficulty;
+}
+
+// Statistics Data Structure
+interface StatRecord {
+  totalTimeSeconds: number; // Accumulate play time
+  bestScore: number;        // Max correct in one session
+  totalCorrect: number;     // Accumulate correct answers
+  totalWrong: number;       // Accumulate wrong answers
+  playCount: number;        // How many times played
+}
+
+type UserStats = Record<string, StatRecord>; // Key: "difficulty_mode"
+
+const MODES: { id: GameMode; label: string; seconds: number; type: 'practice' | 'challenge' }[] = [
+  { id: '2min_prac', label: '2分鐘練習', seconds: 120, type: 'practice' },
+  { id: '4min_prac', label: '4分鐘練習', seconds: 240, type: 'practice' },
+  { id: '1min', label: '1分鐘挑戰', seconds: 60, type: 'challenge' },
+  { id: '2min', label: '2分鐘挑戰', seconds: 120, type: 'challenge' },
+];
+
+const DIFFICULTIES: { id: Difficulty; label: string; desc: string }[] = [
+  { id: 'basic', label: '基礎加減', desc: '一位數加減' },
+  { id: 'times_table', label: '九九乘法', desc: '表內乘法' },
+  { id: '2digit_as', label: '二位數加減', desc: '進位退位' },
+  { id: '3digit_as', label: '三位數加減', desc: '大數挑戰' },
+  { id: '2digit_md', label: '二位數乘除', desc: '含餘數除法' },
+  { id: '3digit_md', label: '三位數乘除', desc: '多層過程' },
+];
+
+// --- Helper Functions ---
+
+const getRandomInt = (min: number, max: number) => Math.floor(Math.random() * (max - min + 1)) + min;
+
+const c = (val: string): GridCell => ({ val, isInput: false });
+const inp = (target: string, id: number): GridCell => ({ val: '', isInput: true, target, slotId: id });
+const line = (): GridCell => ({ val: '', isInput: false, isLine: true });
+const empty = (): GridCell => ({ val: '', isInput: false });
+
+const generateProblem = (diff: Difficulty): Problem => {
+  let num1 = 0;
+  let num2 = 0;
+  let operator: Operator = '+';
+  
+  switch (diff) {
+    case 'basic':
+      operator = Math.random() > 0.5 ? '+' : '-';
+      if (operator === '+') { num1 = getRandomInt(1, 9); num2 = getRandomInt(1, 9); }
+      else { const ans = getRandomInt(0, 9); num2 = getRandomInt(1, 9); num1 = ans + num2; }
+      break;
+    case 'times_table':
+      operator = '×';
+      num1 = getRandomInt(1, 9); num2 = getRandomInt(1, 9);
+      break;
+    case '2digit_as':
+      operator = Math.random() > 0.5 ? '+' : '-';
+      if (operator === '+') { num1 = getRandomInt(10, 99); num2 = getRandomInt(10, 99); }
+      else { num1 = getRandomInt(10, 99); num2 = getRandomInt(10, num1); }
+      break;
+    case '3digit_as':
+      operator = Math.random() > 0.5 ? '+' : '-';
+      if (operator === '+') { num1 = getRandomInt(100, 999); num2 = getRandomInt(100, 999); }
+      else { num1 = getRandomInt(100, 999); num2 = getRandomInt(100, num1); }
+      break;
+    case '2digit_md':
+      operator = Math.random() > 0.5 ? '×' : '÷';
+      if (operator === '×') {
+         const type = Math.random();
+         if (type < 0.33) { num1 = getRandomInt(10, 99); num2 = getRandomInt(2, 9); }
+         else if (type < 0.66) { num1 = getRandomInt(2, 9); num2 = getRandomInt(10, 99); }
+         else { num1 = getRandomInt(10, 99); num2 = getRandomInt(10, 99); }
+      } else {
+         // Division (Quotient > 1)
+         const type = Math.random();
+         if (type < 0.5) { 
+             // 2-digit / 1-digit
+             num2 = getRandomInt(2, 9);
+             const minDiv = Math.max(10, num2 * 2);
+             num1 = getRandomInt(minDiv, 99); 
+         } else { 
+             // 2-digit / 2-digit
+             // Divisor max 49 (so 49*2 = 98 < 100)
+             num2 = getRandomInt(10, 49); 
+             const minDiv = num2 * 2;
+             num1 = getRandomInt(minDiv, 99);
+         }
+      }
+      break;
+    case '3digit_md':
+      operator = Math.random() > 0.5 ? '×' : '÷';
+      if (operator === '×') {
+         const isNum1ThreeDigit = Math.random() > 0.5;
+         if (isNum1ThreeDigit) {
+            num1 = getRandomInt(100, 999);
+            const d2 = Math.random();
+            if (d2 < 0.33) num2 = getRandomInt(2, 9);
+            else if (d2 < 0.66) num2 = getRandomInt(10, 99);
+            else num2 = getRandomInt(100, 999);
+         } else {
+            num2 = getRandomInt(100, 999);
+            const d1 = Math.random();
+            if (d1 < 0.33) num1 = getRandomInt(2, 9);
+            else if (d1 < 0.66) num1 = getRandomInt(10, 99);
+            else num1 = getRandomInt(100, 999);
+         }
+      } else {
+         // Division (Quotient > 1)
+         const type = Math.random();
+         if (type < 0.33) {
+             // 3-digit / 1-digit
+             num2 = getRandomInt(2, 9); 
+             num1 = getRandomInt(100, 999);
+         } else if (type < 0.66) {
+             // 3-digit / 2-digit
+             num2 = getRandomInt(10, 99);
+             const minDiv = Math.max(100, num2 * 2);
+             num1 = getRandomInt(minDiv, 999);
+         } else {
+             // 3-digit / 3-digit
+             // Divisor max 499 (so 499*2 = 998 < 1000)
+             num2 = getRandomInt(100, 499);
+             const minDiv = num2 * 2;
+             num1 = getRandomInt(minDiv, 999);
+         }
+      }
+      break;
+  }
+
+  const grid: GridCell[][] = [];
+  let slotId = 0;
+
+  if (operator === '÷') {
+      const nStr = num1.toString();
+      const dStr = num2.toString();
+      
+      const colDivisorStart = 0;
+      const colBracket = dStr.length;
+      const colDividendStart = dStr.length + 1;
+      const totalCols = dStr.length + 1 + nStr.length;
+
+      const probRow = Array(totalCols).fill(empty());
+      dStr.split('').forEach((ch, i) => probRow[colDivisorStart + i] = c(ch));
+      probRow[colBracket] = c(')'); 
+      nStr.split('').forEach((ch, i) => {
+          const cell = c(ch);
+          cell.borderTop = true;
+          probRow[colDividendStart + i] = cell;
+      });
+
+      const dividendDigits = nStr.split('').map(Number);
+      const qRow = Array(totalCols).fill(empty());
+      
+      grid.push(qRow);
+      grid.push(probRow);
+
+      let chunkStr = "";
+      let chunkVal = 0;
+      let processedCount = 0;
+      
+      while (processedCount < dividendDigits.length) {
+          chunkStr += dividendDigits[processedCount];
+          processedCount++;
+          chunkVal = parseInt(chunkStr);
+          if (chunkVal >= num2) break;
+      }
+      
+      let workingN = chunkVal;
+      let visualIdx = colDividendStart + processedCount - 1;
+      
+      if (workingN < num2 && processedCount === dividendDigits.length) {
+           qRow[colDividendStart + nStr.length - 1] = inp('0', slotId++);
+      } else {
+         while (true) {
+             const qDigit = Math.floor(workingN / num2);
+             const product = qDigit * num2;
+             const remainder = workingN - product;
+
+             qRow[visualIdx] = inp(qDigit.toString(), slotId++);
+
+             const prodStr = product.toString();
+             const rowProd = Array(totalCols).fill(empty());
+             prodStr.split('').reverse().forEach((ch, i) => {
+                 rowProd[visualIdx - i] = inp(ch, slotId++);
+             });
+             grid.push(rowProd);
+
+             const rowLine = Array(totalCols).fill(empty());
+             prodStr.split('').reverse().forEach((ch, i) => {
+                 rowLine[visualIdx - i] = line();
+             });
+             grid.push(rowLine);
+
+             if (processedCount < dividendDigits.length) {
+                 const nextDigit = dividendDigits[processedCount];
+                 const nextVal = remainder * 10 + nextDigit;
+                 const nextStr = nextVal.toString();
+                 
+                 visualIdx++;
+                 processedCount++;
+                 
+                 const rowNext = Array(totalCols).fill(empty());
+                 nextStr.split('').reverse().forEach((ch, i) => {
+                     rowNext[visualIdx - i] = inp(ch, slotId++);
+                 });
+                 grid.push(rowNext);
+                 
+                 workingN = nextVal;
+             } else {
+                 const remStr = remainder.toString();
+                 const rowRem = Array(totalCols).fill(empty());
+                 remStr.split('').reverse().forEach((ch, i) => {
+                     rowRem[visualIdx - i] = inp(ch, slotId++);
+                 });
+                 grid.push(rowRem);
+                 break; 
+             }
+         }
+      }
+
+  } else {
+      const n1Str = num1.toString();
+      const n2Str = num2.toString();
+      const op = operator;
+      
+      let ansStr = "";
+      if (op === '+') ansStr = (num1 + num2).toString();
+      else if (op === '-') ansStr = (num1 - num2).toString();
+      else if (op === '×') ansStr = (num1 * num2).toString();
+
+      const partials: number[] = [];
+      if (op === '×' && num2 >= 10) {
+          for (let i = n2Str.length - 1; i >= 0; i--) {
+              partials.push(num1 * parseInt(n2Str[i]));
+          }
+      }
+
+      let width = Math.max(n1Str.length, n2Str.length + 1, ansStr.length);
+      if (partials.length > 0) {
+          partials.forEach((p, i) => width = Math.max(width, p.toString().length + i));
+      }
+
+      const r0 = Array(width).fill(empty());
+      n1Str.split('').reverse().forEach((ch, i) => r0[width - 1 - i] = c(ch));
+      grid.push(r0);
+
+      const r1 = Array(width).fill(empty());
+      n2Str.split('').reverse().forEach((ch, i) => r1[width - 1 - i] = c(ch));
+      r1[0] = c(op);
+      grid.push(r1);
+
+      grid.push(Array(width).fill(line()));
+
+      if (partials.length > 0) {
+          partials.forEach((p, i) => {
+              const row = Array(width).fill(empty());
+              p.toString().split('').reverse().forEach((ch, chIdx) => {
+                  row[width - 1 - i - chIdx] = inp(ch, slotId++);
+              });
+              grid.push(row);
+          });
+          grid.push(Array(width).fill(line()));
+      }
+
+      const rAns = Array(width).fill(empty());
+      ansStr.split('').reverse().forEach((ch, i) => rAns[width - 1 - i] = inp(ch, slotId++));
+      grid.push(rAns);
+  }
+
+  return { grid, inputCount: slotId, difficulty: diff };
+};
+
+// --- Main Component ---
+
+export default function MathApp() {
+  const [userName, setUserName] = useState('');
+  const [gameState, setGameState] = useState<'intro' | 'menu' | 'stats' | 'playing' | 'result'>('intro');
+  const [selectedMode, setSelectedMode] = useState<GameMode>('2min_prac');
+  const [selectedDiff, setSelectedDiff] = useState<Difficulty>('basic');
+  const [autoCheck, setAutoCheck] = useState(true); 
+  
+  const [timeLeft, setTimeLeft] = useState(0);
+  const [score, setScore] = useState(0);
+  const [correctCount, setCorrectCount] = useState(0);
+  const [wrongCount, setWrongCount] = useState(0);
+  const [initialTime, setInitialTime] = useState(0);
+  
+  const [problem, setProblem] = useState<Problem | null>(null);
+  const [userAnswer, setUserAnswer] = useState<(string | null)[]>([]);
+  const [feedback, setFeedback] = useState<'none' | 'correct' | 'wrong'>('none');
+  const [wrongTimer, setWrongTimer] = useState(0); 
+
+  // Stats Storage
+  const [userStats, setUserStats] = useState<UserStats>({});
+
+  const [dragItem, setDragItem] = useState<{ val: string; x: number; y: number } | null>(null);
+  const dragItemRef = useRef<{ val: string; x: number; y: number } | null>(null); 
+
+  // Load jsPDF from CDN
+  useEffect(() => {
+    if (!document.getElementById('jspdf-script')) {
+        const script = document.createElement('script');
+        script.id = 'jspdf-script';
+        script.src = "https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js";
+        script.async = true;
+        document.body.appendChild(script);
+    }
+  }, []);
+
+  // --- Stats Logic ---
+
+  const updateStats = () => {
+    const key = `${selectedDiff}_${selectedMode}`;
+    const timeSpent = initialTime - timeLeft; 
+    
+    setUserStats(prev => {
+      const current = prev[key] || {
+        totalTimeSeconds: 0,
+        bestScore: 0,
+        totalCorrect: 0,
+        totalWrong: 0,
+        playCount: 0
+      };
+
+      return {
+        ...prev,
+        [key]: {
+          totalTimeSeconds: current.totalTimeSeconds + timeSpent,
+          bestScore: Math.max(current.bestScore, correctCount),
+          totalCorrect: current.totalCorrect + correctCount,
+          totalWrong: current.totalWrong + wrongCount,
+          playCount: current.playCount + 1
+        }
+      };
+    });
+  };
+
+  const formatTime = (seconds: number) => {
+    const m = Math.floor(seconds / 60);
+    const s = seconds % 60;
+    return `${m}分${s}秒`;
+  };
+
+  const generateAndDownloadPDF = () => {
+    // Check if jsPDF is loaded
+    if (!(window as any).jspdf) {
+      alert('PDF 產生器正在載入中，請稍候再試（請確保網路連線正常）。');
+      return;
+    }
+
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const width = 800;
+    const headerHeight = 150;
+    const rowHeight = 60;
+    const entries = Object.entries(userStats);
+    const height = headerHeight + (entries.length + 1) * rowHeight + 100;
+
+    canvas.width = width;
+    canvas.height = height;
+
+    // Draw Background
+    ctx.fillStyle = '#fef3c7'; 
+    ctx.fillRect(0, 0, width, height);
+
+    // Draw Header
+    ctx.fillStyle = '#92400e'; 
+    ctx.font = 'bold 40px "Microsoft JhengHei", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(`${userName} 的小小數學家紀錄`, width / 2, 80);
+
+    ctx.font = '20px "Microsoft JhengHei", sans-serif';
+    ctx.fillStyle = '#b45309';
+    ctx.fillText(`下載日期: ${new Date().toLocaleDateString()}`, width / 2, 120);
+
+    // Draw Table
+    const cols = ['項目 (難度/模式)', '使用時間', '最佳成績', '總答對', '總答錯'];
+    const colX = [20, 300, 450, 580, 700];
+    
+    ctx.fillStyle = '#fff7ed'; 
+    ctx.fillRect(20, 140, width - 40, rowHeight);
+    
+    ctx.fillStyle = '#9a3412'; 
+    ctx.font = 'bold 20px "Microsoft JhengHei", sans-serif';
+    ctx.textAlign = 'left';
+    
+    cols.forEach((text, i) => {
+        ctx.fillText(text, colX[i] + 10, 140 + 40);
+    });
+
+    // Draw Rows
+    entries.forEach(([key, stat], index) => {
+        const y = 140 + (index + 1) * rowHeight;
+        const [diffId, modeId] = key.split('_');
+        const diffLabel = DIFFICULTIES.find(d => d.id === diffId)?.label || diffId;
+        const modeLabel = MODES.find(m => m.id === modeId)?.label || modeId;
+        const fullLabel = `${diffLabel} - ${modeLabel}`;
+
+        if (index % 2 === 0) {
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
+            ctx.fillRect(20, y, width - 40, rowHeight);
+        }
+
+        ctx.fillStyle = '#1f2937';
+        ctx.font = '18px "Microsoft JhengHei", sans-serif';
+        
+        ctx.fillText(fullLabel, colX[0] + 10, y + 40);
+        ctx.fillText(formatTime(stat.totalTimeSeconds), colX[1] + 10, y + 40);
+        ctx.fillText(`${stat.bestScore} 題`, colX[2] + 10, y + 40);
+        ctx.fillText(`${stat.totalCorrect} 次`, colX[3] + 10, y + 40);
+        ctx.fillText(`${stat.totalWrong} 次`, colX[4] + 10, y + 40);
+    });
+
+    // Footer
+    ctx.textAlign = 'center';
+    ctx.font = 'italic 16px sans-serif';
+    ctx.fillStyle = '#9ca3af';
+    ctx.fillText('快樂數學直式挑戰 - 學習歷程', width / 2, height - 30);
+
+    // --- PDF Generation ---
+    const imgData = canvas.toDataURL('image/png');
+    
+    const { jsPDF } = (window as any).jspdf;
+    const doc = new jsPDF({
+        orientation: 'p',
+        unit: 'mm',
+        format: 'a4'
+    });
+    
+    // Fit canvas image into A4 PDF
+    const pdfPageWidth = doc.internal.pageSize.getWidth(); // 210mm
+    const pdfPageHeight = doc.internal.pageSize.getHeight(); // 297mm
+    const widthRatio = pdfPageWidth / width;
+    const imgHeightInPdf = height * widthRatio;
+    
+    doc.addImage(imgData, 'PNG', 0, 0, pdfPageWidth, imgHeightInPdf);
+    doc.save(`${userName}_數學挑戰紀錄.pdf`);
+  };
+
+  // --- Game Loop ---
+
+  useEffect(() => {
+    let timer: NodeJS.Timeout;
+    if (gameState === 'playing' && timeLeft > 0) {
+      timer = setInterval(() => {
+        setTimeLeft((prev) => {
+          if (prev <= 1) {
+            setGameState('result');
+            return 0;
+          }
+          return prev - 1;
+        });
+      }, 1000);
+    }
+    return () => clearInterval(timer);
+  }, [gameState, timeLeft]);
+
+  // Handle Game Over
+  useEffect(() => {
+      if (gameState === 'result') {
+          updateStats();
+      }
+  }, [gameState]);
+
+  // Wrong Answer Timer Logic
+  useEffect(() => {
+    let timer: NodeJS.Timeout;
+    if (feedback === 'wrong') {
+        if (wrongTimer > 0) {
+            timer = setTimeout(() => setWrongTimer(t => t - 1), 1000);
+        } else {
+            // Timer expired, trigger penalty reset
+            setScore(s => s - 1);
+            setWrongCount(w => w + 1);
+            setUserAnswer(new Array(problem?.inputCount || 0).fill(null));
+            setFeedback('none');
+        }
+    }
+    return () => clearTimeout(timer);
+  }, [feedback, wrongTimer, problem]);
+
+  // Pointer Events (Fix for Tablet)
+  useEffect(() => {
+    const handlePointerMove = (e: PointerEvent) => {
+      if (dragItemRef.current) {
+        e.preventDefault();
+        setDragItem({ val: dragItemRef.current.val, x: e.clientX, y: e.clientY });
+      }
+    };
+    const handlePointerUp = (e: PointerEvent) => {
+      if (dragItemRef.current) {
+        const droppedElement = document.elementFromPoint(e.clientX, e.clientY);
+        const slotDiv = droppedElement?.closest('[data-slot-id]');
+        if (slotDiv) {
+          const id = parseInt(slotDiv.getAttribute('data-slot-id') || '-1', 10);
+          if (id !== -1) fillAnswerSlot(id, dragItemRef.current.val);
+        }
+        dragItemRef.current = null;
+        setDragItem(null);
+      }
+    };
+    window.addEventListener('pointermove', handlePointerMove, { passive: false });
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+    };
+  }, []); 
+
+  // Prevent scrolling while dragging on touch devices
+  useEffect(() => {
+    if (dragItem) {
+      const preventScroll = (e: TouchEvent) => e.preventDefault();
+      document.addEventListener('touchmove', preventScroll, { passive: false });
+      return () => document.removeEventListener('touchmove', preventScroll);
+    }
+  }, [dragItem]);
+
+  const userAnswerRef = useRef(userAnswer);
+  const problemRef = useRef(problem);
+  const feedbackRef = useRef(feedback);
+  const autoCheckRef = useRef(autoCheck);
+
+  useEffect(() => { userAnswerRef.current = userAnswer; }, [userAnswer]);
+  useEffect(() => { problemRef.current = problem; }, [problem]);
+  useEffect(() => { feedbackRef.current = feedback; }, [feedback]);
+  useEffect(() => { autoCheckRef.current = autoCheck; }, [autoCheck]);
+
+  const fillAnswerSlot = (id: number, val: string) => {
+    // Block input if correct or currently in wrong penalty time
+    if (feedbackRef.current === 'correct' || feedbackRef.current === 'wrong') return;
+    
+    const currentAns = [...userAnswerRef.current];
+    currentAns[id] = val;
+    setUserAnswer(currentAns);
+    
+    if (autoCheckRef.current && !currentAns.includes(null)) {
+        checkAnswerInternal(currentAns, problemRef.current);
+    }
+  };
+
+  const manualCheck = () => {
+      checkAnswerInternal(userAnswer, problem);
+  };
+
+  const checkAnswerInternal = (finalAns: (string|null)[], currentProb: Problem | null) => {
+    if (!currentProb) return;
+    
+    let isCorrect = true;
+    for (const row of currentProb.grid) {
+        for (const cell of row) {
+            if (cell.isInput && cell.slotId !== undefined) {
+                if (finalAns[cell.slotId] !== cell.target) {
+                    isCorrect = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (isCorrect) {
+      setFeedback('correct');
+      setScore(s => s + 1);
+      setCorrectCount(c => c + 1);
+    } else {
+      setFeedback('wrong');
+      setWrongTimer(5); // Start 5 second countdown
+    }
+  };
+
+  useEffect(() => {
+    if (feedback === 'correct') {
+      const modeConfig = MODES.find(m => m.id === selectedMode);
+      if (modeConfig?.type === 'challenge') {
+        const timer = setTimeout(() => nextProblem(), 600);
+        return () => clearTimeout(timer);
+      }
+    }
+  }, [feedback, selectedMode]);
+
+  const startGame = () => {
+    const modeConfig = MODES.find(m => m.id === selectedMode);
+    const t = modeConfig ? modeConfig.seconds : 60;
+    setTimeLeft(t);
+    setInitialTime(t);
+    setScore(0);
+    setCorrectCount(0);
+    setWrongCount(0);
+    setGameState('playing');
+    nextProblem();
+  };
+
+  const nextProblem = () => {
+    const newProb = generateProblem(selectedDiff);
+    setProblem(newProb);
+    setUserAnswer(new Array(newProb.inputCount).fill(null));
+    setFeedback('none');
+  };
+
+  const handleDragStart = (e: React.PointerEvent, val: string) => {
+    e.preventDefault(); 
+    if (e.target instanceof Element && e.target.hasPointerCapture(e.pointerId)) {
+       e.target.releasePointerCapture(e.pointerId);
+    }
+
+    const newItem = { val, x: e.clientX, y: e.clientY };
+    setDragItem(newItem);
+    dragItemRef.current = newItem;
+  };
+
+  // --- Render Views ---
+
+  const renderIntro = () => (
+    <div className="flex flex-col items-center justify-center h-[100dvh] bg-gradient-to-br from-yellow-100 to-amber-200 p-4">
+        <div className="bg-white p-8 rounded-3xl shadow-2xl max-w-md w-full text-center border-4 border-amber-300">
+            <div className="flex justify-center mb-6">
+                <div className="bg-amber-500 p-4 rounded-full text-white shadow-lg animate-bounce">
+                    <User size={48} />
+                </div>
+            </div>
+            <h1 className="text-3xl font-bold text-amber-800 mb-2">歡迎來到數學挑戰</h1>
+            <p className="text-gray-500 mb-8">請輸入你的名字開始挑戰！</p>
+            
+            <input 
+                type="text" 
+                placeholder="請輸入名字..." 
+                className="w-full text-center text-2xl p-4 rounded-xl border-2 border-gray-300 focus:border-amber-500 focus:ring-4 focus:ring-amber-200 outline-none transition-all mb-6 bg-gray-50 font-bold text-gray-700 placeholder-gray-300"
+                value={userName}
+                onChange={(e) => setUserName(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && userName.trim() && setGameState('menu')}
+            />
+
+            <button 
+                disabled={!userName.trim()}
+                onClick={() => setGameState('menu')}
+                className="w-full py-4 rounded-xl bg-indigo-600 text-white font-bold text-xl shadow-lg hover:bg-indigo-700 disabled:bg-gray-300 disabled:cursor-not-allowed transition-all active:scale-95"
+            >
+                進入遊戲
+            </button>
+        </div>
+    </div>
+  );
+
+  const renderStats = () => (
+    <div className="flex flex-col items-center h-[100dvh] bg-amber-50 p-2 sm:p-4 font-sans overflow-hidden">
+        <div className="bg-white rounded-2xl shadow-xl w-full max-w-2xl border-4 border-amber-200 flex flex-col h-full">
+            {/* Header */}
+            <div className="p-4 border-b border-gray-100 flex justify-between items-center bg-amber-50">
+                <div className="flex items-center gap-2">
+                    <FileText className="text-amber-600" />
+                    <h2 className="text-xl font-bold text-gray-800">{userName} 的使用紀錄</h2>
+                </div>
+                <button onClick={() => setGameState('menu')} className="bg-white p-2 rounded-lg border border-gray-200 hover:bg-gray-50 text-gray-600">
+                    <XCircle size={24} />
+                </button>
+            </div>
+
+            {/* Content */}
+            <div className="flex-1 overflow-auto p-4">
+                {Object.keys(userStats).length === 0 ? (
+                    <div className="h-full flex flex-col items-center justify-center text-gray-400 gap-4">
+                        <LogOut size={48} className="opacity-20" />
+                        <p>還沒有任何紀錄喔，快去挑戰吧！</p>
+                    </div>
+                ) : (
+                    <div className="grid gap-4">
+                        {Object.entries(userStats).map(([key, stat]) => {
+                            const [diffId, modeId] = key.split('_');
+                            const diffLabel = DIFFICULTIES.find(d => d.id === diffId)?.label;
+                            const modeLabel = MODES.find(m => m.id === modeId)?.label;
+
+                            return (
+                                <div key={key} className="bg-gray-50 rounded-xl p-4 border border-gray-100 shadow-sm">
+                                    <div className="flex justify-between items-center mb-2">
+                                        <span className="font-bold text-gray-700">{diffLabel}</span>
+                                        <span className="text-xs bg-indigo-100 text-indigo-700 px-2 py-1 rounded-full">{modeLabel}</span>
+                                    </div>
+                                    <div className="grid grid-cols-4 gap-2 text-center">
+                                        <div className="bg-white p-2 rounded-lg">
+                                            <div className="text-xs text-gray-400">總時間</div>
+                                            <div className="font-mono font-bold text-gray-800">{formatTime(stat.totalTimeSeconds)}</div>
+                                        </div>
+                                        <div className="bg-white p-2 rounded-lg">
+                                            <div className="text-xs text-gray-400">最佳答對</div>
+                                            <div className="font-mono font-bold text-amber-600">{stat.bestScore}</div>
+                                        </div>
+                                        <div className="bg-white p-2 rounded-lg">
+                                            <div className="text-xs text-gray-400">總正確</div>
+                                            <div className="font-mono font-bold text-green-600">{stat.totalCorrect}</div>
+                                        </div>
+                                        <div className="bg-white p-2 rounded-lg">
+                                            <div className="text-xs text-gray-400">總錯誤</div>
+                                            <div className="font-mono font-bold text-red-400">{stat.totalWrong}</div>
+                                        </div>
+                                    </div>
+                                </div>
+                            );
+                        })}
+                    </div>
+                )}
+            </div>
+
+            {/* Footer */}
+            <div className="p-4 border-t border-gray-100 bg-gray-50">
+                <button 
+                    onClick={generateAndDownloadPDF}
+                    disabled={Object.keys(userStats).length === 0}
+                    className="w-full py-3 bg-red-600 hover:bg-red-700 text-white rounded-xl font-bold flex items-center justify-center gap-2 shadow-md disabled:bg-gray-300 disabled:cursor-not-allowed transition-all"
+                >
+                    <Download size={20} /> 下載紀錄 PDF
+                </button>
+            </div>
+        </div>
+    </div>
+  );
+
+  const renderMenu = () => (
+    <div className="flex flex-col items-center justify-center h-[100dvh] bg-amber-50 p-2 sm:p-4 font-sans overflow-hidden">
+      <div className="bg-white p-4 sm:p-6 rounded-2xl sm:rounded-3xl shadow-xl w-full max-w-md border-b-4 sm:border-b-8 border-amber-200 flex flex-col h-full max-h-[900px] justify-between">
+        
+        {/* Compact Header */}
+        <div className="flex justify-between items-center shrink-0 mb-1">
+             <div className="flex items-center gap-2">
+                 <div className="bg-yellow-400 p-2 rounded-full text-white shadow-md">
+                    <Calculator size={24} />
+                 </div>
+                 <div className="flex flex-col">
+                    <h1 className="text-lg sm:text-2xl font-bold text-amber-800 leading-none">數學挑戰</h1>
+                    <span className="text-xs text-gray-400">Hi, {userName}</span>
+                 </div>
+             </div>
+             <button onClick={() => setGameState('stats')} className="bg-gray-100 p-2 rounded-lg text-gray-600 hover:bg-gray-200 transition-colors flex items-center gap-1 text-xs font-bold">
+                 <FileText size={18} /> 使用紀錄
+             </button>
+        </div>
+
+        {/* Check Toggle */}
+        <div className="flex justify-center my-2 shrink-0">
+            <div className="bg-gray-100 p-1 rounded-lg flex shadow-inner text-xs sm:text-sm">
+                <button onClick={() => setAutoCheck(true)} className={`px-3 py-1.5 rounded-md font-bold transition-all flex items-center gap-1 ${autoCheck ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-400'}`}>
+                    <CheckSquare size={14} /> 自動檢查答案
+                </button>
+                <button onClick={() => setAutoCheck(false)} className={`px-3 py-1.5 rounded-md font-bold transition-all flex items-center gap-1 ${!autoCheck ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-400'}`}>
+                    <MousePointerClick size={14} /> 手動檢查答案
+                </button>
+            </div>
+        </div>
+
+        {/* Difficulty Selection */}
+        <div className="space-y-1 flex-[3] min-h-0 flex flex-col justify-center" style={{ flex: 3 }}>
+          <p className="font-bold text-gray-700 ml-1 text-xs sm:text-sm shrink-0">1. 選擇題型</p>
+          <div className="grid grid-cols-2 gap-2 h-full">
+            {DIFFICULTIES.map((d) => (
+              <button key={d.id} onClick={() => setSelectedDiff(d.id)} className={`p-1 sm:p-2 rounded-xl border-2 text-center flex flex-col items-center justify-center transition-all h-full ${selectedDiff === d.id ? 'border-blue-500 bg-blue-50 text-blue-700 ring-1 ring-blue-200' : 'border-gray-200 text-gray-600 hover:border-blue-300'}`}>
+                <div className="font-bold text-sm sm:text-lg leading-tight">{d.label}</div>
+                <div className="text-[10px] sm:text-xs text-gray-400 leading-tight">{d.desc}</div>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Mode Selection */}
+        <div className="space-y-1 mt-2 flex-[2] min-h-0 flex flex-col justify-center" style={{ flex: 2 }}>
+          <p className="font-bold text-gray-700 ml-1 text-xs sm:text-sm shrink-0">2. 選擇模式</p>
+          <div className="grid grid-cols-2 gap-2 h-full">
+            {MODES.map((m) => (
+              <button key={m.id} onClick={() => setSelectedMode(m.id)} className={`p-1 sm:p-2 rounded-xl border-2 text-center flex flex-col items-center justify-center transition-all h-full ${selectedMode === m.id ? m.type === 'practice' ? 'bg-teal-500 text-white border-teal-700' : 'bg-orange-500 text-white border-orange-700' : 'bg-gray-100 text-gray-600 border-gray-300 hover:bg-gray-200'}`}>
+                <div className="font-bold text-sm sm:text-lg">{m.label}</div>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Start Button */}
+        <button onClick={startGame} className="mt-4 w-full py-3 sm:py-4 rounded-xl bg-indigo-600 text-white font-bold text-lg sm:text-xl shadow-md border-b-4 border-indigo-800 hover:bg-indigo-700 active:translate-y-1 transition-all flex items-center justify-center gap-2 shrink-0">
+          <Play size={20} fill="currentColor" /> 開始挑戰
+        </button>
+      </div>
+    </div>
+  );
+
+  const renderGame = () => {
+    if (!problem) return null;
+    const currentMode = MODES.find(m => m.id === selectedMode);
+    const isPractice = currentMode?.type === 'practice';
+    const showNextButton = feedback === 'correct' && isPractice;
+    const showCheckButton = !autoCheck && feedback !== 'correct' && feedback !== 'wrong';
+
+    const cellClassBase = "w-10 sm:w-16 md:w-20 flex items-center justify-center";
+    const cellClassHeight = "h-14 sm:h-20 md:h-24";
+    const cellClassHeightLine = "h-2 sm:h-4";
+    const textClass = "text-3xl sm:text-4xl md:text-5xl font-mono font-bold";
+
+    return (
+      <div className="flex flex-col h-[100dvh] bg-slate-50 w-full relative select-none touch-none overflow-hidden">
+        {/* Header */}
+        <div className={`flex-none p-2 sm:p-4 text-white flex justify-between items-center shadow-md z-20 w-full ${selectedMode.includes('prac') ? 'bg-teal-600' : 'bg-orange-600'}`}>
+          <div className="flex items-center gap-2 sm:gap-4 flex-1">
+            <Clock size={20} className="sm:w-8 sm:h-8" />
+            <span className={`font-mono text-xl sm:text-3xl font-bold ${timeLeft < 10 ? 'text-red-300 animate-pulse' : ''}`}>{Math.floor(timeLeft / 60)}:{(timeLeft % 60).toString().padStart(2, '0')}</span>
+            {selectedMode.includes('prac') && <span className="text-xs sm:text-sm bg-teal-800 px-2 py-1 rounded hidden sm:inline-block">練習模式</span>}
+          </div>
+
+          {showCheckButton && (
+            <div className="flex-none mx-2">
+                <button 
+                    onClick={manualCheck}
+                    className="bg-white text-blue-600 hover:bg-blue-50 px-4 py-2 rounded-full font-bold shadow-lg border-2 border-blue-200 hover:border-blue-300 flex items-center gap-2 transition-all active:scale-95 whitespace-nowrap animate-pulse"
+                >
+                    <CheckSquare size={20} />
+                    <span className="hidden sm:inline">檢查答案</span>
+                    <span className="sm:hidden">檢查</span>
+                </button>
+            </div>
+          )}
+
+          <div className="flex items-center gap-2 sm:gap-4 flex-1 justify-end">
+             <div className="flex items-center gap-1 bg-black/10 px-2 py-1 rounded-lg"><CheckCircle size={18} className="text-green-300 sm:w-6 sm:h-6"/><span className="font-mono text-lg sm:text-2xl">{score}</span></div>
+             <div className="flex items-center gap-1 bg-black/10 px-2 py-1 rounded-lg"><XCircle size={18} className="text-red-300 sm:w-6 sm:h-6"/><span className="font-mono text-lg sm:text-2xl">{wrongCount}</span></div>
+             <button onClick={() => setGameState('menu')} className="bg-white/20 p-2 rounded hover:bg-white/30 ml-1"><RotateCcw size={18} className="sm:w-6 sm:h-6" /></button>
+          </div>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 flex flex-col md:flex-row w-full overflow-hidden relative">
+            <div className="flex-1 flex flex-col items-center justify-center p-2 relative overflow-y-auto">
+                <div className="h-10 sm:h-14 mb-2 w-full flex items-center justify-center shrink-0">
+                    {feedback === 'correct' && <div className="flex items-center gap-2 bg-green-100 text-green-700 px-4 sm:px-6 py-1 sm:py-2 rounded-full shadow-sm animate-bounce"><CheckCircle size={20} className="sm:w-6 sm:h-6" /><span className="font-bold text-base sm:text-xl">答對了！</span></div>}
+                    {feedback === 'wrong' && (
+                        <div className="flex items-center gap-2 bg-red-100 text-red-600 px-4 sm:px-6 py-1 sm:py-2 rounded-full shadow-sm animate-shake">
+                            <AlertCircle size={20} className="sm:w-6 sm:h-6" />
+                            <span className="font-bold text-base sm:text-xl">
+                                再試一次 ({wrongTimer})
+                            </span>
+                        </div>
+                    )}
+                </div>
+
+                <div className="bg-white border-2 border-gray-300 rounded-xl p-4 sm:p-6 lg:p-10 shadow-xl max-w-full overflow-auto">
+                    <div className={`grid gap-0 text-gray-800 leading-none ${textClass}`} style={{ gridTemplateColumns: `repeat(${problem.grid[0].length}, min-content)` }}>
+                        {problem.grid.map((row, rIdx) => {
+                            const isLineRow = row.some(c => c.isLine);
+                            const rowHeightClass = isLineRow ? cellClassHeightLine : cellClassHeight;
+
+                            return (
+                                <React.Fragment key={rIdx}>
+                                    {row.map((cell, cIdx) => {
+                                        if (cell.isLine) {
+                                            return <div key={`${rIdx}-${cIdx}`} className={`flex items-center justify-center w-full ${cellClassBase} ${rowHeightClass}`}><div className="h-0.5 sm:h-1 bg-gray-800 w-full"></div></div>;
+                                        }
+                                        if (cell.val === ')') {
+                                            return (
+                                                <div key={`${rIdx}-${cIdx}`} className={`${cellClassBase} ${rowHeightClass} relative`}>
+                                                    <svg width="100%" height="100%" viewBox="0 0 40 100" preserveAspectRatio="none" className="text-gray-800 stroke-current stroke-[4] fill-none">
+                                                        <path d="M 40 0 L 0 0 Q 40 50 0 100" />
+                                                    </svg>
+                                                </div>
+                                            );
+                                        }
+                                        return (
+                                            <div key={`${rIdx}-${cIdx}`} 
+                                                data-slot-id={cell.isInput ? cell.slotId : undefined}
+                                                className={`
+                                                    ${cellClassBase} ${rowHeightClass}
+                                                    ${cell.borderTop ? 'border-t-4 border-gray-800' : ''}
+                                                    ${cell.val === '...' ? 'border-none text-gray-400' : ''}
+                                                    ${cell.val === '.' ? 'border-none' : ''}
+                                                    ${cell.isInput ? 'border-2 sm:border-4 rounded-lg transition-all touch-none bg-gray-50' : ''}
+                                                    ${cell.isInput && userAnswer[cell.slotId!] ? 'bg-blue-100 border-blue-500 text-blue-900' : ''}
+                                                    ${cell.isInput && !userAnswer[cell.slotId!] ? 'border-gray-300 border-dashed hover:bg-blue-50' : ''}
+                                                    ${cell.isInput && feedback === 'wrong' ? 'bg-red-50 border-red-400 animate-pulse text-red-500' : ''}
+                                                    ${cell.isInput && feedback === 'correct' ? 'bg-green-100 border-green-500 text-green-800' : ''}
+                                                `}
+                                            >
+                                                {cell.isInput ? userAnswer[cell.slotId!] : cell.val}
+                                            </div>
+                                        );
+                                    })}
+                                </React.Fragment>
+                            );
+                        })}
+                    </div>
+                </div>
+                
+                <div className="mt-4 text-gray-400 font-bold text-xs sm:text-sm tracking-widest text-center shrink-0">
+                    {DIFFICULTIES.find(d => d.id === selectedDiff)?.label} 
+                    {autoCheck ? ' (自動檢查答案)' : ' (手動檢查答案)'}
+                </div>
+            </div>
+
+            <div className="flex-none w-full md:w-64 lg:w-72 bg-white border-t md:border-t-0 md:border-l border-gray-200 z-10 shadow-[-5px_-5px_15px_rgba(0,0,0,0.05)] md:shadow-[-5px_0_15px_rgba(0,0,0,0.05)] p-2 sm:p-4 flex flex-col justify-center">
+            {showNextButton ? (
+                <div className="w-full h-full flex items-center justify-center animate-in slide-in-from-bottom duration-300">
+                    <button onClick={nextProblem} className="w-full bg-green-600 hover:bg-green-700 active:scale-95 text-white text-2xl font-bold py-6 rounded-2xl shadow-lg flex items-center justify-center gap-3 transition-all h-32 md:h-auto md:py-12">下一題 <ArrowRight size={32} /></button>
+                </div>
+            ) : (
+                <>
+                    <div className="flex justify-between items-center mb-2 px-1 shrink-0"><span className="text-sm font-bold text-gray-400 flex items-center gap-1"><Hand size={16} /> 拖曳數字卡片</span></div>
+                    <div className="grid grid-cols-5 md:grid-cols-2 gap-2 sm:gap-3 h-full md:h-auto content-center">
+                        {[...Array(10)].map((_, i) => (
+                            <div key={i} onPointerDown={(e) => handleDragStart(e, i.toString())} className="h-14 sm:h-16 md:h-20 w-full bg-white rounded-xl text-2xl sm:text-3xl font-bold font-mono shadow-md border-b-4 border-gray-300 flex items-center justify-center text-gray-700 cursor-grab active:cursor-grabbing touch-none hover:bg-gray-50 hover:border-blue-300 active:scale-95 transition-transform">{i}</div>
+                        ))}
+                    </div>
+                </>
+            )}
+            </div>
+        </div>
+
+        {dragItem && <div className="fixed pointer-events-none z-50 w-16 h-16 sm:w-20 sm:h-20 bg-blue-600 text-white rounded-lg shadow-2xl flex items-center justify-center text-3xl font-bold font-mono opacity-90 border-2 border-white transform -translate-x-1/2 -translate-y-1/2" style={{ left: dragItem.x, top: dragItem.y }}>{dragItem.val}</div>}
+      </div>
+    );
+  };
+
+  const renderResult = () => (
+    <div className="flex flex-col items-center justify-center h-[100dvh] bg-gradient-to-b from-blue-50 to-indigo-100 p-4">
+      <div className="bg-white p-8 rounded-3xl shadow-2xl max-w-md w-full text-center relative overflow-hidden">
+        <div className="absolute top-0 left-0 w-full h-2 bg-gradient-to-r from-red-400 via-yellow-400 to-green-400"></div>
+        <div className="mb-6 flex justify-center">{score > 0 ? <div className="bg-yellow-100 p-6 rounded-full text-yellow-500 animate-bounce"><Trophy size={64} className="sm:w-24 sm:h-24" fill="currentColor" /></div> : <div className="bg-gray-100 p-6 rounded-full text-gray-500"><Star size={64} className="sm:w-24 sm:h-24" /></div>}</div>
+        <h2 className="text-3xl sm:text-4xl font-bold text-gray-800 mb-2">時間到！</h2>
+        <p className="text-gray-500 mb-6 text-sm sm:text-lg">做得好！來看看你的成績</p>
+        <div className="bg-gray-50 rounded-xl p-6 mb-8 grid grid-cols-2 gap-4">
+            <div className="flex flex-col items-center"><span className="text-4xl sm:text-5xl font-bold text-indigo-600">{score}</span><span className="text-sm sm:text-base text-gray-500 uppercase font-bold tracking-wider">總積分</span></div>
+            <div className="flex flex-col items-center border-l border-gray-200"><span className="text-4xl sm:text-5xl font-bold text-green-600">{correctCount}</span><span className="text-sm sm:text-base text-gray-500 uppercase font-bold tracking-wider">答對</span></div>
+            <div className="col-span-2 flex flex-col items-center border-t border-gray-200 pt-4 mt-2"><span className="text-2xl sm:text-3xl font-bold text-red-500">{wrongCount}</span><span className="text-xs sm:text-sm text-gray-400 uppercase font-bold tracking-wider">錯誤次數</span></div>
+        </div>
+        <button onClick={() => setGameState('menu')} className="w-full py-4 sm:py-5 rounded-2xl bg-indigo-600 text-white font-bold text-xl sm:text-2xl shadow-lg hover:bg-indigo-700 transition-all">再玩一次</button>
+      </div>
+    </div>
+  );
+
+  return (
+    <>
+      {gameState === 'intro' && renderIntro()}
+      {gameState === 'menu' && renderMenu()}
+      {gameState === 'stats' && renderStats()}
+      {gameState === 'playing' && renderGame()}
+      {gameState === 'result' && renderResult()}
+    </>
+  );
+}
